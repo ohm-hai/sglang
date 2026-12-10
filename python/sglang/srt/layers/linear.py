@@ -1813,6 +1813,39 @@ class RowParallelLinear(LinearBase):
             output_bias = self.bias if self.skip_bias_add else None
             return output, output_bias
 
+        # K3-BI: deterministic TP-invariant RowParallelLinear (fixed global K-chunk order 0..7)
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if (
+            is_batch_invariant_mode_enabled()
+            and (self.reduce_results or getattr(self, "_k3bi_ordered_reduce", False))
+            and not skip_all_reduce
+            and not should_skip_mlp_all_reduce()
+            and output_tensor is None
+            and isinstance(input_parallel, torch.Tensor)
+            and input_parallel.is_cuda
+            and input_parallel.dtype == torch.bfloat16
+            and hasattr(self, "weight")
+            and self.weight.dtype == torch.bfloat16
+        ):
+            tp_ord = getattr(self, "_k3bi_tp_ordered", None)
+            if tp_ord is None:
+                from k3_bi_kernels.tree_reduce import K31TpOrdered
+
+                if self.use_dp_attention_reduce:
+                    pg = get_parallel().attn_tp_group.device_group if tp_size > 1 else None
+                elif self.tp_group is not None and tp_size > 1:
+                    pg = self.tp_group.device_group
+                else:
+                    pg = None
+                tp_ord = K31TpOrdered(pg)
+                self._k3bi_tp_ordered = tp_ord
+            output = tp_ord.row_parallel_linear(input_parallel, self.weight)
+            if self.bias is not None and not self.skip_bias_add:
+                output = output + self.bias
+            output_bias = self.bias if self.skip_bias_add else None
+            return output, output_bias
+
         if self.use_dp_attention_reduce:
             symm_ctx = use_symmetric_memory(get_parallel().attn_tp_group)
         else:

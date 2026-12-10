@@ -657,6 +657,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         ]
 
     def restore_weights_before_loading(self, layer):
+        if (
+            get_exec().deterministic.enable_deterministic_inference
+            and hasattr(layer, "_k3bi_raw_specs")
+        ):
+            # Drop packed W4A16 buffers first so peak VRAM never doubles during RL weight update
+            if hasattr(layer, "_k3bi_packed"):
+                delattr(layer, "_k3bi_packed")
+            for name, (shape, dtype, dev) in layer._k3bi_raw_specs.items():
+                param = getattr(layer, name)
+                param.data = torch.empty(shape, dtype=dtype, device=dev)
+            return
+
         if not (self.use_marlin and not self.use_mega_moe):
             return
 
@@ -681,6 +693,38 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         layer._mxfp4_marlin_reload_in_place = True
 
     def process_weights_after_loading(self, layer):
+        if get_exec().deterministic.enable_deterministic_inference:
+            from k3_bi_kernels.moe_fi_w4a16 import repack_mxfp4_for_fi_w4a16
+            from k3_bi_kernels.tree_reduce import K31TreeAllReduce
+            from sglang.srt.runtime_context import get_parallel
+
+            gate_first = not getattr(
+                self.moe_runner_config, "gate_up_interleaved", False
+            )
+            layer._k3bi_packed = repack_mxfp4_for_fi_w4a16(
+                layer.w13_weight.data.view(torch.uint8),
+                layer.w13_weight_scale.data.view(torch.uint8),
+                layer.w2_weight.data.view(torch.uint8),
+                layer.w2_weight_scale.data.view(torch.uint8),
+                gate_first=gate_first,
+            )
+            ep_size = getattr(layer, "moe_ep_size", 1)
+            ep_pg = get_parallel().moe_ep_group.device_group if ep_size > 1 else None
+            if not hasattr(layer, "_k3bi_tree_reduce"):
+                layer._k3bi_tree_reduce = K31TreeAllReduce(ep_pg)
+            # Save original specs for RL restore_weights_before_loading, then release duplicate raw storage
+            dev = layer.w13_weight.device
+            if not hasattr(layer, "_k3bi_raw_specs"):
+                layer._k3bi_raw_specs = {
+                    name: (tuple(getattr(layer, name).shape), getattr(layer, name).dtype, dev)
+                    for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+                }
+            layer.w13_weight.data = torch.empty(0, dtype=torch.uint8, device=dev)
+            layer.w13_weight_scale.data = torch.empty(0, dtype=torch.uint8, device=dev)
+            layer.w2_weight.data = torch.empty(0, dtype=torch.uint8, device=dev)
+            layer.w2_weight_scale.data = torch.empty(0, dtype=torch.uint8, device=dev)
+            return
+
         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
             # sizing. No weight_dtype keeps bf16 dispatch, the validated default here.
@@ -1673,6 +1717,26 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             StandardCombineInput,
         )
         from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+        if hasattr(layer, "_k3bi_packed"):
+            from k3_bi_kernels.moe_fi_w4a16 import run_w4a16_moe
+
+            x = dispatch_output.hidden_states
+            topk_weights, topk_ids, _ = dispatch_output.topk_output
+            out = run_w4a16_moe(
+                x,
+                topk_ids,
+                topk_weights,
+                layer._k3bi_packed,
+                num_experts=layer.num_experts,
+                num_local_experts=layer.num_local_experts,
+                local_expert_offset=layer.moe_ep_rank * layer.num_local_experts,
+                tree_reduce=layer._k3bi_tree_reduce,
+                situ_beta=self.moe_runner_config.gemm1_alpha or 4.0,
+                situ_linear_beta=self.moe_runner_config.gemm1_clamp_limit or 25.0,
+                routed_scaling_factor=1.0,
+            )
+            return StandardCombineInput(hidden_states=out)
 
         if self.use_deep_gemm:
             # Handles standard AND deepep_ll/deepep_normal dispatch formats via

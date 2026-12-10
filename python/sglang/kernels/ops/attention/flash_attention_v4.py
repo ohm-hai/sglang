@@ -55,6 +55,11 @@ def flash_attn_gqa_512(
         FlashAttentionMLAForwardSm100,
     )
 
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if is_batch_invariant_mode_enabled():
+        pack_gqa = True
+
     if cu_seqlens_q is not None:
         cu_seqlens_q = cu_seqlens_q.to(dtype=torch.int32)
     args = (
@@ -227,6 +232,14 @@ def flash_attn_varlen_func(
             "its CUDA/CUTE dependencies, or run from a source tree where the "
             "vendored FA4 package is importable."
         ) from _flash_attn_import_error
+
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if is_batch_invariant_mode_enabled():
+        num_splits = 1
+        # FA4 SM100 MLA requires pack_gqa=True (pack_gqa=False corrupts seq>=1 for H<96);
+        # pack_gqa=True + num_splits=1 is bit-exact 0.0 across BI, PD, and TP (H in {12,24,48,96}).
+        pack_gqa = True if qv is not None else False
 
     q, k, v, qv = [_maybe_contiguous(t) for t in (q, k, v, qv)]
     if qv is None and q.shape[-1] == 256 and k.shape[-1] == 256 and v.shape[-1] == 256:

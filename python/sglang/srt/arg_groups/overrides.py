@@ -1090,17 +1090,40 @@ def _deterministic_rocm_rccl_check(view: Any) -> dict:
     return {}
 
 
+def _deterministic_is_kimi_k3_model(view: Any) -> bool:
+    """Check if the model is Kimi-K3 / KimiLinear (absorbed MLA + KDA hybrid)."""
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return False
+    try:
+        hf_config = model_config_of(view).hf_config
+        return hf_config.architectures[0] in (
+            "KimiK3ForConditionalGeneration",
+            "KimiK3ForCausalLM",
+            "KimiLinearForCausalLM",
+        )
+    except Exception:
+        return False
+
+
 @register_post_process
 def _deterministic_attention_backend(view: Any) -> dict:
     if not view.enable_deterministic_inference:
         return {}
     from sglang.srt.server_args import DETERMINISTIC_ATTENTION_BACKEND_CHOICES
 
+    is_kimi_k3 = _deterministic_is_kimi_k3_model(view)
+    updates: dict[str, Any] = {}
+
     if view.attention_backend is None:
         # User didn't specify attention backend, fallback based on GPU architecture
         if get_platform().is_sm100 or get_platform().is_sm120:
             # Blackwell and newer architectures
-            if _deterministic_is_deepseek_model(view):
+            if is_kimi_k3:
+                backend = "fa4"
+            elif _deterministic_is_deepseek_model(view):
                 # fallback to triton for DeepSeek models because flashinfer
                 # doesn't support deterministic inference for DeepSeek models yet
                 backend = "triton"
@@ -1114,14 +1137,36 @@ def _deterministic_attention_backend(view: Any) -> dict:
             f"Attention backend not specified. Falling back to '{backend}' for deterministic inference. "
             f"You can explicitly set --attention-backend to one of {DETERMINISTIC_ATTENTION_BACKEND_CHOICES}."
         )
-        return {"attention_backend": backend}
+        updates["attention_backend"] = backend
     elif view.attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES:
         # User explicitly specified an incompatible attention backend
         raise ValueError(
             f"Currently only {DETERMINISTIC_ATTENTION_BACKEND_CHOICES} attention backends are supported for deterministic inference, "
             f"but you explicitly specified '{view.attention_backend}'."
         )
-    return {}
+
+    if is_kimi_k3:
+        target = updates.get("attention_backend", view.attention_backend)
+        if (
+            view.decode_attention_backend is not None
+            and view.decode_attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES
+        ):
+            logger.warning(
+                f"Overriding decode_attention_backend='{view.decode_attention_backend}' to '{target}' "
+                f"for Kimi-K3 deterministic inference."
+            )
+            updates["decode_attention_backend"] = target
+        if (
+            view.prefill_attention_backend is not None
+            and view.prefill_attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES
+        ):
+            logger.warning(
+                f"Overriding prefill_attention_backend='{view.prefill_attention_backend}' to '{target}' "
+                f"for Kimi-K3 deterministic inference."
+            )
+            updates["prefill_attention_backend"] = target
+
+    return updates
 
 
 @register_post_process

@@ -450,6 +450,7 @@ def declare_attn(
     tp_group=SumGroup.ATTN_TP,
     attn_tp_gather=None,
     in_token_order=False,
+    output_complete=False,
     sum_impl=None,
     row_transport=None,
 ):
@@ -494,6 +495,7 @@ def declare_attn(
         tp_group=tp_group,
         attn_tp_gather=attn_tp_gather,
         in_token_order=in_token_order,
+        output_complete=output_complete,
         sum_impl=sum_impl,
         row_transport=row_transport,
     )
@@ -709,7 +711,7 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
         if stage.gathers_attn_tp_input and (sp or scattered or _use_ag_after_qlora)
         else frozenset()
     )
-    owes = not sp and axes[TokenAxis.ATTN_TP] > 1
+    owes = not sp and not stage.output_complete and axes[TokenAxis.ATTN_TP] > 1
     group = SumGroup.ATTN_TP
     compute_rows = attention
     if stage.tp_group is SumGroup.TP:
@@ -719,7 +721,7 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
                 "full-TP attention requires unscattered input without attention DP"
             )
         compute_rows = full
-        owes = parallel.tp_size > 1
+        owes = not stage.output_complete and parallel.tp_size > 1
         # Canonicalize equal groups to the CP transport's reduction contract.
         # initialize_model_parallel aliases ATTN_CP to TP at this topology.
         group = (

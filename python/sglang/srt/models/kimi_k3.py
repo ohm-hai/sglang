@@ -297,7 +297,16 @@ def _dense_mlp_parallel_group() -> str:
     layout without a device-type branch in shared model code."""
     return (
         "attn_tp"
-        if get_parallel().enable_dense_mlp_attn_tp and is_dp_attention_enabled()
+        if (
+            (
+                get_parallel().enable_dense_mlp_attn_tp
+                or (
+                    get_exec().deterministic.enable_deterministic_inference
+                    and get_parallel().attn_tp_size < get_parallel().tp_size
+                )
+            )
+            and is_dp_attention_enabled()
+        )
         else "tp"
     )
 
@@ -339,6 +348,8 @@ class KimiK3MLP(nn.Module):
             prefix=f"{prefix}.down_proj",
             parallel_group=parallel_group,
         )
+        if get_exec().deterministic.enable_deterministic_inference:
+            self.down_proj._k3bi_ordered_reduce = True
         if hidden_act == "silu":
             self.act_fn = SiluAndMul()
         elif hidden_act == "situ":
@@ -630,9 +641,19 @@ class KimiK3MoE(nn.Module):
                 "shared_experts_tp" if requested_shared_tp is not None else "attn_tp"
             )
         else:
-            # The full TP group, which _reduce_shared sums over, whatever the
-            # dense MLP's sharding.
-            shared_experts_parallel_group = "tp"
+            # In BI mode with DP attention (e.g. tp=32, attn_dp=4 -> attn_tp=8),
+            # shard shared_experts over attn_tp so K_global=6144 uses S_global=8
+            # (matching Megatron TP=8 bit-for-bit) over intra-node NVLink.
+            if (
+                get_exec().deterministic.enable_deterministic_inference
+                and is_dp_attention_enabled()
+                and parallel.attn_tp_size < parallel.tp_size
+            ):
+                shared_experts_parallel_group = "attn_tp"
+            else:
+                # The full TP group, which _reduce_shared sums over, whatever the
+                # dense MLP's sharding.
+                shared_experts_parallel_group = "tp"
         if self.num_shared_experts is not None and self.num_shared_experts > 0:
             shared_intermediate_size = moe_intermediate_size * self.num_shared_experts
             if shared_tp is not None and shared_intermediate_size % shared_tp != 0:
@@ -735,6 +756,8 @@ class KimiK3MoE(nn.Module):
         quantized or mixed-dtype checkpoints keep the unfused path.
         """
         if not self.use_latent_moe:
+            return
+        if get_exec().deterministic.enable_deterministic_inference:
             return
         # These merged layouts feed CUDA and ROCm fused front kernels. Keeping the
         # regular parameters on other devices avoids a large transient copy
@@ -1504,6 +1527,153 @@ class KimiK3MoE(nn.Module):
         # starts; only `a`'s producer can still be in flight at PDL entry.
         return _add3(out, shared_output, prefix_sum, prefetch_bc=True)
 
+    def _forward_k3bi(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        prefix_sum: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        from k3_bi_kernels.bi_gemm import bi_linear
+        from k3_bi_kernels.moe_fi_w4a16 import run_w4a16_moe
+        from k3_bi_kernels.ops import bi_add3_bf16, bi_moe_router_with_sorted, bi_rmsnorm
+
+        # Overlap shared_experts (uses disjoint "tp" symmetric pool over attn_tp<=8 NVLink)
+        # with the routed MoE path (uses "ep" symmetric pool or multi-node NCCL EP=32) — 100% bit-exact!
+        # Only avoid overlapping two NCCL collectives on separate streams.
+        shared_output = None
+        tp_ord = getattr(
+            getattr(self.shared_experts, "down_proj", None), "_k3bi_tp_ordered", None
+        )
+        ep_tree = getattr(self.experts, "_k3bi_tree_reduce", None)
+        shared_uses_nccl = (
+            os.environ.get("K3BI_FORCE_NCCL") == "1"
+            or (tp_ord is not None and tp_ord.pool.use_nccl)
+            or (tp_ord is None and get_parallel().attn_tp_size > 8)
+        )
+        ep_uses_nccl = (
+            os.environ.get("K3BI_FORCE_NCCL") == "1"
+            or (ep_tree is not None and ep_tree.pool.use_nccl)
+            or (ep_tree is None and get_parallel().moe_ep_size > 8)
+        )
+        both_nccl = shared_uses_nccl and ep_uses_nccl
+        use_alt = (
+            self.shared_experts is not None
+            and self.alt_stream is not None
+            and not both_nccl
+        )
+        if use_alt:
+            current_stream = torch.cuda.current_stream()
+            self.alt_stream.wait_stream(current_stream)
+            hidden_states.record_stream(self.alt_stream)
+            with torch.cuda.stream(self.alt_stream):
+                shared_output = self.shared_experts(hidden_states)
+                shared_output.record_stream(current_stream)
+
+        cfg = self.topk.topk_config
+        topk_weights, topk_ids, pre_sorted = bi_moe_router_with_sorted(
+            hidden_states,
+            self.gate.weight,
+            self.gate.e_score_correction_bias,
+            num_local_experts=self.experts.num_local_experts,
+            ep_world_size=ep_tree.world_size if ep_tree is not None else 1,
+            top_k=cfg.top_k,
+            renormalize=cfg.renormalize,
+            routed_scaling_factor=cfg.routed_scaling_factor,
+        )
+        from sglang.srt.layers.moe.topk import capture_routed_experts_if_allowed
+
+        capture_routed_experts_if_allowed(cfg, self.layer_idx, topk_ids)
+        if self.use_latent_moe:
+            from k3_bi_kernels.tree_reduce import (
+                K31TreeAllReduce,
+                project_replicated_rows,
+                project_sharded_rows_and_gather,
+            )
+
+            # Under multi-node EP (e.g. TP32/attn_dp4/EP32), shard latent projections
+            # over intra-node NVLink attn_tp=8 (uses disjoint "ep" symmetric pool).
+            row_shard_comm = ep_tree
+            if ep_tree is not None and ep_tree.pool.use_nccl:
+                row_shard_comm = getattr(self, "_k3bi_attn_tp_row_shard", None)
+                if row_shard_comm is None:
+                    attn_tp_size = get_parallel().attn_tp_size
+                    if (
+                        attn_tp_size > 1
+                        and attn_tp_size <= 8
+                        and os.environ.get("K3BI_FORCE_NCCL") != "1"
+                    ):
+                        row_shard_comm = K31TreeAllReduce(
+                            get_parallel().attn_tp_group.device_group
+                        )
+                    else:
+                        row_shard_comm = ep_tree
+                    self._k3bi_attn_tp_row_shard = row_shard_comm
+
+            routed_input = project_replicated_rows(
+                hidden_states, self.routed_expert_down_proj.weight, row_shard_comm
+            )
+            norm_w = (
+                self.routed_expert_norm.weight
+                if self.routed_expert_norm is not None
+                else None
+            )
+            norm_eps = (
+                self.routed_expert_norm.variance_epsilon
+                if self.routed_expert_norm is not None
+                else 1e-5
+            )
+            latent, is_sharded = run_w4a16_moe(
+                routed_input,
+                topk_ids,
+                topk_weights,
+                self.experts._k3bi_packed,
+                num_experts=self.experts.num_experts,
+                num_local_experts=self.experts.num_local_experts,
+                local_expert_offset=self.experts.moe_ep_rank * self.experts.num_local_experts,
+                tree_reduce=self.experts._k3bi_tree_reduce,
+                situ_beta=self.experts.moe_runner_config.gemm1_alpha or 4.0,
+                situ_linear_beta=self.experts.moe_runner_config.gemm1_clamp_limit or 25.0,
+                routed_scaling_factor=1.0,
+                pre_sorted=pre_sorted,
+                norm_weight=norm_w,
+                norm_eps=norm_eps,
+                return_sharded_info=True,
+            )
+            if is_sharded:
+                out = project_sharded_rows_and_gather(
+                    latent, hidden_states.shape[0], self.routed_expert_up_proj.weight, ep_tree
+                )
+            else:
+                out = project_replicated_rows(
+                    latent, self.routed_expert_up_proj.weight, row_shard_comm
+                )
+        else:
+            out = run_w4a16_moe(
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                self.experts._k3bi_packed,
+                num_experts=self.experts.num_experts,
+                num_local_experts=self.experts.num_local_experts,
+                local_expert_offset=self.experts.moe_ep_rank * self.experts.num_local_experts,
+                tree_reduce=self.experts._k3bi_tree_reduce,
+                situ_beta=self.experts.moe_runner_config.gemm1_alpha or 4.0,
+                situ_linear_beta=self.experts.moe_runner_config.gemm1_clamp_limit or 25.0,
+                routed_scaling_factor=1.0,
+                pre_sorted=pre_sorted,
+            )
+        if self.shared_experts is not None:
+            if use_alt:
+                torch.cuda.current_stream().wait_stream(self.alt_stream)
+            else:
+                shared_output = self.shared_experts(hidden_states)
+            if prefix_sum is not None:
+                return bi_add3_bf16(out, shared_output, prefix_sum)
+            return out + shared_output
+        if prefix_sum is not None:
+            return out + prefix_sum
+        return out
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1516,6 +1686,12 @@ class KimiK3MoE(nn.Module):
         residual add to its stage boundary and takes none."""
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
+        if (
+            get_exec().deterministic.enable_deterministic_inference
+            and hasattr(self.experts, "_k3bi_packed")
+        ):
+            out = self._forward_k3bi(hidden_states, prefix_sum=prefix_sum)
+            return out.view(num_tokens, hidden_size)
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
             out = self._forward_fused(hidden_states, prefix_sum=prefix_sum)
         else:
@@ -1790,7 +1966,8 @@ class KimiK3DeltaAttention(nn.Module):
             projection_size,
             self.hidden_size,
             bias=False,
-            # The stage boundary completes the attention-TP sum.
+            # The stage boundary completes the attention-TP sum (except BI mode
+            # where K31TpOrdered completes it inside o_proj via _k3bi_ordered_reduce).
             reduce_results=False,
             quant_config=quant_config,
             parallel_group="attn_tp",
@@ -1799,6 +1976,8 @@ class KimiK3DeltaAttention(nn.Module):
             use_dp_attention_reduce=not self.all_reduce_fusion,
             prefix=f"{prefix}.o_proj",
         )
+        if get_exec().deterministic.enable_deterministic_inference:
+            self.o_proj._k3bi_ordered_reduce = True
         if self.all_reduce_fusion and not _o_proj_takes_output(self.o_proj):
             # the fused AR reduces o_proj's output in place out of a symmetric
             # buffer, which needs the GEMM to write into caller-owned storage
@@ -1851,6 +2030,41 @@ class KimiK3DeltaAttention(nn.Module):
         the BF16 tiny-GEMM buffers here, in place once built: captured CUDA
         graphs hold them."""
         if not self.use_full_rank_gate:
+            return
+        if get_exec().deterministic.enable_deterministic_inference:
+            # Under S=1 deterministic bi_linear, every output row dot product is bit-exact
+            # independent of N -> merge [qkv, g, f_a, b] into ONE GEMM for M <= 256 (decode!),
+            # and keep a zero-copy [f_a, b] tail view for M > 256 so qkvg stays wave-aligned!
+            # Works for MXFP4 (attention linears are unquantized BF16) and attn_dp > 1.
+            if (
+                not self._bfa_uses_block_fp8
+                and all(
+                    getattr(m, "weight", None) is not None
+                    and type(m.weight.data) is torch.Tensor
+                    and m.weight.dim() == 2
+                    and m.weight.dtype == torch.bfloat16
+                    for m in (self.fused_qkvg_proj, self.f_a_proj, self.b_proj)
+                )
+            ):
+                prev_w = getattr(self, "_k3bi_qkvgbfa_w", None)
+                merged, sizes = _merge_weights_as_views(
+                    [self.fused_qkvg_proj, self.f_a_proj, self.b_proj],
+                    pad_rows_to=8,
+                    merged=prev_w,
+                )
+                self._k3bi_qkvgbfa_w = merged
+                self._k3bi_qkvgbfa_sizes = [
+                    *self.split_sizes,  # qkv, g
+                    sizes[1],           # f_a
+                    sizes[2],           # b
+                    merged.shape[0] - sum(sizes),  # alignment pad
+                ]
+                self._k3bi_bfa_w = merged[sizes[0] :]
+                self._k3bi_bfa_sizes = [
+                    sizes[1],
+                    sizes[2],
+                    merged.shape[0] - sum(sizes),
+                ]
             return
         if _is_npu:
             return
@@ -2013,7 +2227,7 @@ class KimiK3DeltaAttention(nn.Module):
             return
         layer = self.attn
         w = layer.conv_weights
-        if _is_npu:
+        if _is_npu or get_exec().deterministic.enable_deterministic_inference:
             return
         seg = 12 * 128  # compiled for H = HV = 12 heads of 128 (TP8)
         if (
@@ -2122,11 +2336,31 @@ class KimiK3DeltaAttention(nn.Module):
                 )
                 beta = bfa[..., n_fa : n_fa + n_b]
             else:
-                fused_states, _ = self.fused_qkvg_proj(hidden_states)
-                qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
-                beta = self.b_proj(hidden_states)[0]
-                f_a = self.f_a_proj(hidden_states)[0]
-                forget_gate = f_a if defer_f_b else self.f_b_proj(f_a)[0]
+                k3bi_w = getattr(self, "_k3bi_qkvgbfa_w", None)
+                if k3bi_w is not None and hidden_states.shape[0] <= 256:
+                    from k3_bi_kernels.bi_gemm import bi_linear
+
+                    fused_states = bi_linear(hidden_states, k3bi_w)
+                    qkv, g_proj_states, f_a, beta, _pad = torch.split(
+                        fused_states, self._k3bi_qkvgbfa_sizes, dim=-1
+                    )
+                    forget_gate = f_a if defer_f_b else self.f_b_proj(f_a)[0]
+                elif k3bi_w is not None:
+                    from k3_bi_kernels.bi_gemm import bi_linear
+
+                    fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                    qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
+                    bfa_states = bi_linear(hidden_states, self._k3bi_bfa_w)
+                    f_a, beta, _pad = torch.split(
+                        bfa_states, self._k3bi_bfa_sizes, dim=-1
+                    )
+                    forget_gate = f_a if defer_f_b else self.f_b_proj(f_a)[0]
+                else:
+                    fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                    qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
+                    beta = self.b_proj(hidden_states)[0]
+                    f_a = self.f_a_proj(hidden_states)[0]
+                    forget_gate = f_a if defer_f_b else self.f_b_proj(f_a)[0]
         else:
             fused_states = self.fused_qkvbfg_a_proj(hidden_states)
             qkv, beta, fg_a_states = torch.split(fused_states, self.split_sizes, dim=-1)
@@ -2188,7 +2422,20 @@ class KimiK3DeltaAttention(nn.Module):
             self.attn._k3_deferred_f_b = False
         if not fused_onorm:
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
-            core_attn_out = self.o_norm(core_attn_out, norm_gate)
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            if is_batch_invariant_mode_enabled():
+                from k3_bi_kernels.ops import bi_rmsnorm_gated
+
+                core_attn_out = bi_rmsnorm_gated(
+                    core_attn_out,
+                    self.o_norm.weight,
+                    norm_gate,
+                    eps=self.o_norm.eps,
+                    activation="sigmoid",
+                )
+            else:
+                core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
         if self.all_reduce_fusion:
             out = _k3_symm_o_proj_out(self.o_proj, core_attn_out)
@@ -2232,10 +2479,13 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             q_lora_rank=config.q_lora_rank,
             kv_lora_rank=config.kv_lora_rank,
             skip_rope=True,
-            # The stage boundary completes the attention-TP sum.
+            # The stage boundary completes the attention-TP sum (except BI mode
+            # where K31TpOrdered completes it inside o_proj via _k3bi_ordered_reduce).
             reduce_results=False,
             alt_stream=alt_stream,
         )
+        if get_exec().deterministic.enable_deterministic_inference:
+            self.o_proj._k3bi_ordered_reduce = True
         if split_gguf_kv_b:
             del self.fused_qkv_a_proj_with_mqa
             del self.kv_b_proj
@@ -2327,6 +2577,7 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             # the instance level (weights, reduce_results, loading untouched).
             self._gate_hidden_states = None
             self._gate_pending_stream = None
+            # Pure read-only bi_linear on alt_stream is 100% deterministic & bit-exact!
             self._gate_alt_stream = gate_alt_stream
             # Above this token count the attention-core kernels fill the SMs
             # on their own and the overlap only adds sync overhead (same
@@ -2344,14 +2595,23 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                 self._gate_hidden_states = None
                 if gate_input is not None and not isinstance(x, tuple):
                     gate = self._compute_output_gate(gate_input)
-                    from sglang.kernels.ops.elementwise import mla_output_gate
+                    from sglang.srt.batch_invariant_ops import (
+                        is_batch_invariant_mode_enabled,
+                    )
 
-                    if mla_output_gate.covered(x, gate):
-                        # One kernel for x * sigmoid(gate); double rounding
-                        # matches the unfused pair bit-for-bit.
-                        x = mla_output_gate.kimi_k3_mla_output_gate(x, gate)
+                    if is_batch_invariant_mode_enabled():
+                        from k3_bi_kernels.ops import bi_mul_sigmoid_bf16
+
+                        x = bi_mul_sigmoid_bf16(x, gate)
                     else:
-                        x = x * torch.sigmoid(gate)
+                        from sglang.kernels.ops.elementwise import mla_output_gate
+
+                        if mla_output_gate.covered(x, gate):
+                            # One kernel for x * sigmoid(gate); double rounding
+                            # matches the unfused pair bit-for-bit.
+                            x = mla_output_gate.kimi_k3_mla_output_gate(x, gate)
+                        else:
+                            x = x * torch.sigmoid(gate)
                 elif self._gate_pending_stream is not None:
                     # Even a skipped gate must close its capture branch.
                     torch.cuda.current_stream().wait_stream(self._gate_pending_stream)
@@ -2380,6 +2640,10 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         param.data.copy_(loaded_weight)
 
     def dispatch_attn_forward_method(self, forward_batch) -> AttnForwardMethod:
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if is_batch_invariant_mode_enabled():
+            return AttnForwardMethod.MLA
         method = super().dispatch_attn_forward_method(forward_batch)
         if getattr(self, "_kimi_split_gguf_kv_b", False):
             return AttnForwardMethod.MLA
@@ -2445,6 +2709,8 @@ def _shards_moe_rows() -> bool:
 def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
     """Whether the attention-residual bank asks for o_proj's all-reduce fused
     with the pending residual add."""
+    if get_exec().deterministic.enable_deterministic_inference:
+        return False
     attn_tp_size = get_parallel().attn_tp_size
     return (
         attn_tp_size > 1
@@ -2538,6 +2804,9 @@ def _stage_facts(
                 else bank.ffn_update
             ),
         )
+    bi_mode = get_exec().deterministic.enable_deterministic_inference
+    if bi_mode:
+        attn_ops["output_complete"] = True
     return (
         declare_attn(**attn_ops),
         declare_ffn(
@@ -2551,8 +2820,9 @@ def _stage_facts(
                 else resolve_linear_parallel_group(_dense_mlp_parallel_group())[1]
             ),
             # A latent MoE completes its output sum together with
-            # the latent reduction its norm needs.
-            output_complete=is_moe and _uses_latent_moe(config),
+            # the latent reduction its norm needs. Under BI mode, dense MLP
+            # also completes its TP reduction inside K31TpOrdered.
+            output_complete=bi_mode or (is_moe and _uses_latent_moe(config)),
         ),
     )
 
@@ -2694,6 +2964,8 @@ class KimiK3DecoderLayer(nn.Module):
         pending residual add ahead of the bank's FFN read: the fused
         all-reduce on every row, or the tuned reduce-scatter onto this rank's
         attention-TP shard (SP-MoE)."""
+        if get_exec().deterministic.enable_deterministic_inference:
+            return ()
         if self.all_reduce_fusion:
             return (ReadoutFusion(SumGroup.ATTN_TP, _k3_all_reduce_add),)
         if self._sp_moe and k3_sp_collective.enabled():

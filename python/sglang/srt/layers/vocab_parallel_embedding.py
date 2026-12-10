@@ -526,7 +526,29 @@ class VocabParallelEmbedding(torch.nn.Module):
             and self.tp_size > 1
             and not get_attn_tp_context().input_scattered
         ):
-            if self.use_attn_tp_group:
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            if (
+                is_batch_invariant_mode_enabled()
+                and output_parallel.dtype == torch.bfloat16
+            ):
+                if not hasattr(self, "_k3bi_tp_reduce"):
+                    from k3_bi_kernels.tree_reduce import K31TpOrdered
+                    from sglang.srt.distributed.parallel_state import (
+                        get_tp_group,
+                    )
+                    from sglang.srt.runtime_context import get_parallel
+
+                    pg = (
+                        get_parallel().attn_tp_group.device_group
+                        if self.use_attn_tp_group
+                        else get_tp_group().device_group
+                    )
+                    self._k3bi_tp_reduce = K31TpOrdered(pg)
+                output_parallel = self._k3bi_tp_reduce.all_reduce_bf16(
+                    output_parallel
+                )
+            elif self.use_attn_tp_group:
                 output_parallel = attn_tp_all_reduce(output_parallel)
             else:
                 # Reduce across all the model parallel GPUs.

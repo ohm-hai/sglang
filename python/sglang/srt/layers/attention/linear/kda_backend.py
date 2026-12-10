@@ -469,6 +469,49 @@ def ragged_verify_dense_scatter_indices(
     ).clamp_(max=batch_size * draft_token_num)
 
 
+class _KdaCfbiAuxPoolSibling:
+    """SlotIndexedState sibling keeping KdaCfbiAuxPool in sync with MambaPool
+    slot lifecycle (clear_slots, copy_from/COW, move_kv_cache, CPU round-trip)."""
+
+    def __init__(self, pools: dict[int, object]):
+        self.pools = pools
+
+    def reset_slots(self, indices: torch.Tensor) -> None:
+        if indices.numel() == 0:
+            return
+        for pool in self.pools.values():
+            pool.reset_slots(indices)
+
+    def copy_slots(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
+        if src_index.numel() == 0:
+            return
+        for pool in self.pools.values():
+            pool.copy_slot(src_index, dst_index)
+
+    def get_cpu_slots(self, indices: torch.Tensor):
+        return {
+            layer_id: pool.get_cpu_slots(indices)
+            for layer_id, pool in self.pools.items()
+        }
+
+    def load_cpu_slots(self, data, indices: torch.Tensor) -> None:
+        if not data or indices.numel() == 0:
+            return
+        for layer_id, layer_data in data.items():
+            pool = self.pools.get(layer_id)
+            if pool is not None:
+                pool.load_cpu_slots(layer_data, indices)
+
+    def iter_transfer_state_entries(self):
+        for layer_id, pool in self.pools.items():
+            yield ("kda_cfbi_k0", pool.K_buf[0], 0, layer_id)
+            yield ("kda_cfbi_k1", pool.K_buf[1], 0, layer_id)
+            yield ("kda_cfbi_g0", pool.G_buf[0], 0, layer_id)
+            yield ("kda_cfbi_g1", pool.G_buf[1], 0, layer_id)
+            yield ("kda_cfbi_u", pool.U_buf, 0, layer_id)
+            yield ("kda_cfbi_p", pool.P_buf, 0, layer_id)
+
+
 class KDAAttnBackend(MambaAttnBackendBase):
     """Attention backend for KDA (Kimi Delta Attention) linear attention."""
 
@@ -519,6 +562,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 enable_two_batch_overlap=get_exec().overlap.enable_two_batch_overlap,
                 prefill_cuda_graph_backend=get_exec().graph.cuda_graph_config.prefill.backend,
             )
+        self._k3bi_aux_pools: dict[int, object] = {}
+        self._k3bi_aux_sibling = None
+        if get_exec().deterministic.enable_deterministic_inference:
+            mamba_pool = getattr(model_runner.req_to_token_pool, "mamba_pool", None)
+            if mamba_pool is not None:
+                self._k3bi_aux_sibling = _KdaCfbiAuxPoolSibling(self._k3bi_aux_pools)
+                mamba_pool.register_slot_state(self._k3bi_aux_sibling)
         # One-shot; emitted at the first fused-decode interception below.
         self._fused_override_notice = (
             "K3 fused KDA decode engaged: --linear-attn-decode-backend "
@@ -748,6 +798,23 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 ]
             )
             if (
+                get_exec().deterministic.enable_deterministic_inference
+                and forward_batch.forward_mode.is_extend_without_speculative()
+            ):
+                aligned_len = forward_batch.mamba_track_aligned_lens()
+                if aligned_len is not None:
+                    mask = forward_batch.mamba_track_mask
+                    self.forward_metadata.k3bi_track_offsets = torch.where(
+                        mask,
+                        aligned_len.to(torch.int32),
+                        torch.zeros_like(aligned_len, dtype=torch.int32),
+                    )
+                    self.forward_metadata.k3bi_track_dst_slots = torch.where(
+                        mask,
+                        self.forward_metadata.mamba_track_indices.to(torch.int32),
+                        torch.full_like(aligned_len, -1, dtype=torch.int32),
+                    )
+            if (
                 self.kernel_dispatcher.extend_kernel.uses_state_checkpoints
                 and forward_batch.forward_mode.is_extend_without_speculative()
                 and self.forward_metadata.track_ssm_h_src is not None
@@ -767,6 +834,21 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     self.mamba_chunk_size,
                 )
 
+    def _get_k3bi_aux_pool(self, layer_id: int, ssm_states: torch.Tensor):
+        pools = getattr(self, "_k3bi_aux_pools", None)
+        if pools is None:
+            pools = {}
+            self._k3bi_aux_pools = pools
+        pool = pools.get(layer_id)
+        if pool is None:
+            from k3_bi_kernels.kda_cfbi import KdaCfbiAuxPool
+
+            pool = KdaCfbiAuxPool.allocate(
+                ssm_states.shape[0], ssm_states.shape[1], ssm_states.device
+            )
+            pools[layer_id] = pool
+        return pool
+
     def forward_decode(
         self,
         layer: RadixLinearAttention,
@@ -781,6 +863,59 @@ class KDAAttnBackend(MambaAttnBackendBase):
         ssm_states = layer_cache.temporal
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
+
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if is_batch_invariant_mode_enabled():
+            from k3_bi_kernels.kda_cfbi import (
+                kda_cfbi_decode_slots,
+                kda_cfbi_track_aux_slots,
+            )
+            from k3_bi_kernels.ops import bi_kda_conv1d_step_fp32
+
+            qkv = bi_kda_conv1d_step_fp32(
+                mixed_qkv,
+                conv_states,
+                layer.conv_weights,
+                cache_indices,
+                bias=layer.bias,
+                activation="silu",
+            )
+            q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+            q = q.unflatten(-1, (layer.num_q_heads, layer.head_q_dim))
+            k = k.unflatten(-1, (layer.num_k_heads, layer.head_k_dim))
+            v = v.unflatten(-1, (layer.num_v_heads, layer.head_v_dim))
+            aux_pool = self._get_k3bi_aux_pool(layer.layer_id, ssm_states)
+            out = kda_cfbi_decode_slots(
+                q,
+                k,
+                v,
+                a,
+                b,
+                layer.A_log,
+                layer.dt_bias,
+                cache_indices,
+                ssm_states,
+                aux_pool,
+                scale=layer.head_k_dim ** -0.5,
+                lower_bound=layer.lower_bound,
+            )
+            self._track_mamba_state_decode(
+                forward_batch,
+                conv_states,
+                ssm_states,
+                cache_indices,
+                layer.layer_id,
+            )
+            if forward_batch.mamba_track_mask is not None:
+                kda_cfbi_track_aux_slots(
+                    aux_pool,
+                    cache_indices,
+                    forward_batch.mamba_track_mask,
+                    self.forward_metadata.mamba_track_indices,
+                    forward_batch.batch_size,
+                )
+            return out.unsqueeze(0)
 
         # ReplaySSM is mostly a GDN bandwidth optimization. It remains wired for
         # KDA correctness paths, but packed decode is faster for KDA today.
@@ -1091,6 +1226,61 @@ class KDAAttnBackend(MambaAttnBackendBase):
             mixed_qkv = mixed_qkv[:logical_num_tokens]
             a = a[:, :logical_num_tokens]
             b = b[:, :logical_num_tokens]
+
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if is_batch_invariant_mode_enabled():
+            from k3_bi_kernels.kda_cfbi import kda_cfbi_prefill_varlen
+            from k3_bi_kernels.ops import bi_kda_short_conv_varlen
+
+            if self.forward_metadata.has_mamba_track_mask:
+                mamba_cache_params.conv[0][
+                    self.forward_metadata.conv_states_mask_indices
+                ] = mixed_qkv[self.forward_metadata.track_conv_indices]
+
+            has_initial_state = forward_batch.extend_prefix_lens > 0
+            qkv = bi_kda_short_conv_varlen(
+                mixed_qkv,
+                layer.conv_weights,
+                query_start_loc,
+                conv_states=mamba_cache_params.conv[0],
+                cache_indices=cache_indices,
+                has_initial_state=has_initial_state,
+                bias=layer.bias,
+                activation="silu",
+            )
+            q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+            q = q.unflatten(-1, (layer.num_q_heads, layer.head_q_dim))
+            k = k.unflatten(-1, (layer.num_k_heads, layer.head_k_dim))
+            v = v.unflatten(-1, (layer.num_v_heads, layer.head_v_dim))
+            aux_pool = self._get_k3bi_aux_pool(layer.layer_id, ssm_states)
+            core_attn_out = kda_cfbi_prefill_varlen(
+                q,
+                k,
+                v,
+                a,
+                b,
+                layer.A_log,
+                layer.dt_bias,
+                query_start_loc,
+                scale=layer.head_k_dim ** -0.5,
+                lower_bound=layer.lower_bound,
+                ssm_states=ssm_states,
+                aux_pool=aux_pool,
+                cache_indices=cache_indices,
+                has_initial_state=has_initial_state,
+                track_offsets=getattr(self.forward_metadata, "k3bi_track_offsets", None),
+                track_dst_slots=getattr(
+                    self.forward_metadata, "k3bi_track_dst_slots", None
+                ),
+            ).unsqueeze(0)
+            if logical_num_tokens < physical_num_tokens:
+                pad = core_attn_out.new_zeros(
+                    (1, physical_num_tokens - logical_num_tokens)
+                    + tuple(core_attn_out.shape[2:])
+                )
+                core_attn_out = torch.cat((core_attn_out, pad), dim=1)
+            return core_attn_out
 
         if self.forward_metadata.has_mamba_track_mask:
             # Snapshot the conv sliding window at the last track-aligned chunk

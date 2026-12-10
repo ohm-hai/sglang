@@ -205,6 +205,13 @@ class SituAndMul(BaseFusedOp):
         return (gate * up).to(x.dtype)
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if is_batch_invariant_mode_enabled():
+            from k3_bi_kernels.ops import bi_situ_and_mul
+
+            return bi_situ_and_mul(x, self.beta, self.linear_beta)
+
         from sglang.kernels.ops.activation import situ_and_mul
 
         return situ_and_mul(x, None, self.beta, self.linear_beta)

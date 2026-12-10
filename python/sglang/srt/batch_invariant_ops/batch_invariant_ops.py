@@ -599,21 +599,40 @@ def mean_dim(
 
 
 def mm_batch_invariant(a, b):
+    if a.is_cuda and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16:
+        from k3_bi_kernels.bi_gemm import bi_linear
+
+        return bi_linear(a, b.t().contiguous())
     return matmul_persistent(a, b)
 
 
 def mm_out_batch_invariant(
     a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor
 ) -> torch.Tensor:
+    if a.is_cuda and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16:
+        from k3_bi_kernels.bi_gemm import bi_linear, linear_f32
+
+        if out.dtype == torch.float32:
+            return out.copy_(linear_f32(a, b.t().contiguous()))
+        if out.dtype == torch.bfloat16:
+            return out.copy_(bi_linear(a, b.t().contiguous()))
     return out.copy_(matmul_persistent(a, b))
 
 
 def addmm_batch_invariant(bias, a, b):
+    if a.is_cuda and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16:
+        from k3_bi_kernels.bi_gemm import bi_linear
+
+        return bi_linear(a, b.t().contiguous()) + bias
     return matmul_persistent(a, b, bias=bias)
 
 
 def _log_softmax_batch_invariant(input, dim, _half_to_float):
     assert not _half_to_float, "not implemented"
+    if input.is_cuda:
+        from k3_bi_kernels.ops import bi_log_softmax
+
+        return bi_log_softmax(input, dim=dim)
     return log_softmax(input, dim=dim)
 
 
@@ -754,6 +773,19 @@ def bmm_kernel_persistent(
 
 def bmm_batch_invariant(a, b, *, out=None):
     # Batched matrix multiply: (B, M, K) x (B, K, N) -> (B, M, N)
+    if (
+        a.ndim == 3
+        and b.ndim == 3
+        and a.is_cuda
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+    ):
+        from k3_bi_kernels.ops import bi_bmm
+
+        res = bi_bmm(a, b)
+        if out is not None:
+            return out.copy_(res)
+        return res
     # Process batches in parallel with our persistent kernel
     if a.ndim == 3 and b.ndim == 3:
         # Check constraints
@@ -950,22 +982,10 @@ def rms_norm(
 def rms_norm_batch_invariant(
     input: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
 ) -> torch.Tensor:
-    """
-    Batch-invariant wrapper for RMS normalization.
+    if input.is_cuda:
+        from k3_bi_kernels.ops import bi_rmsnorm
 
-    This function provides a deterministic, batch-invariant implementation
-    of RMS normalization for use with the batch_invariant mode.
-
-    Adapted from @https://github.com/vllm-project/vllm/blob/66a168a197ba214a5b70a74fa2e713c9eeb3251a/vllm/model_executor/layers/batch_invariant.py#L649
-
-    Args:
-        input: Input tensor of shape (..., hidden_size)
-        weight: Weight tensor of shape (hidden_size,)
-        eps: Small constant for numerical stability
-
-    Returns:
-        RMS normalized tensor
-    """
+        return bi_rmsnorm(input, weight, eps=eps)
     return rms_norm(input, weight, eps=eps)
 
 
@@ -995,6 +1015,13 @@ def _rms_norm_aten_compat(input, normalized_shape, weight=None, eps=None):
 
 
 def _mm_dtype_compat(self, mat2, out_dtype):
+    if self.is_cuda and self.dtype == torch.bfloat16 and mat2.dtype == torch.bfloat16:
+        from k3_bi_kernels.bi_gemm import bi_linear, linear_f32
+
+        if out_dtype == torch.float32:
+            return linear_f32(self, mat2.t().contiguous())
+        if out_dtype == torch.bfloat16:
+            return bi_linear(self, mat2.t().contiguous())
     return matmul_persistent(self.contiguous(), mat2.contiguous(), out_dtype=out_dtype)
 
 

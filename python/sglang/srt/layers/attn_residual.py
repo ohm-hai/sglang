@@ -42,6 +42,10 @@ def _supports_attn_res_tma(capability: tuple[int, int]) -> bool:
 def _use_fast(hidden_size: int) -> bool:
     """The TMA kernel needs SM100+ except SM12x (tcgen05, cp.async.bulk)
     and its H=7168 template; everything else takes the triton pipeline."""
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if is_batch_invariant_mode_enabled():
+        return False
     global _FAST_SUPPORTED
     if not is_cuda():
         return False
@@ -364,6 +368,19 @@ def aggregate_stream(
     raw wire only carries the current block's running prefix."""
     if nvb == 0:
         return prefix_sum
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if is_batch_invariant_mode_enabled():
+        from k3_bi_kernels.ops import bi_attn_res_aggregate
+
+        return bi_attn_res_aggregate(
+            prefix_sum,
+            bank,
+            nvb,
+            score_norm.weight,
+            score_proj.weight,
+            score_norm.variance_epsilon,
+        )
     if _use_hip_fused(prefix_sum.shape[1], nvb):
         return _aggregate_hip(
             prefix_sum, None, bank, nvb, score_proj, score_norm, None
@@ -431,6 +448,23 @@ def _aggregate(
     """
     if prefix_sum.shape[0] == 0:
         return prefix_sum
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if is_batch_invariant_mode_enabled():
+        from k3_bi_kernels.ops import bi_attn_res_fused
+
+        normed, _ = bi_attn_res_fused(
+            prefix_sum,
+            bank,
+            nvb,
+            score_norm.weight,
+            score_proj.weight,
+            out_norm.weight,
+            eps=score_norm.variance_epsilon,
+            out_eps=out_norm.variance_epsilon,
+            write_bank_row=write_bank_row,
+        )
+        return normed
     if _use_fast(prefix_sum.shape[1]):
         return _aggregate_fast(
             prefix_sum,
@@ -530,6 +564,27 @@ class AttnResidual:
         block_residual = (
             self.block_residual if rows is None else self.block_residual[rows]
         )
+
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if is_batch_invariant_mode_enabled():
+            from k3_bi_kernels.ops import bi_attn_res_fused
+
+            normed, prefix = bi_attn_res_fused(
+                hidden_states if prefix_sum is None else prefix_sum,
+                block_residual,
+                nvb,
+                score_norm.weight,
+                score_proj.weight,
+                out_norm.weight,
+                prefix_b=(None if prefix_sum is None else hidden_states),
+                eps=score_norm.variance_epsilon,
+                out_eps=out_norm.variance_epsilon,
+                write_bank_row=write,
+            )
+            if write:
+                self._count_write(rows)
+            return normed, prefix
 
         fused_write = write and (
             _use_fast(hidden_states.shape[1])
